@@ -3,7 +3,7 @@
 // to GitHub through a Chrome profile that is logged in to GitHub, and puts the
 // resulting user-attachments URLs into the PR description.
 //
-//   pr-media-upload --login                  log in once (opens Chrome)
+//   pr-media-upload --login                  log in (opens Chrome), only when it asks
 //   pr-media-upload <TICKET-KEY> <PR-URL>    upload and fill the ### Result cells
 //
 // The PR description marks each cell with <!-- pr-media:<file name> -->.
@@ -23,13 +23,21 @@ const HOST = process.env.PR_MEDIA_HOST || "roverspace";
 const PROFILE = path.join(os.homedir(), ".local/share/pr-media/chrome-profile");
 const SSO_URL = "https://github.com/orgs/roverdotcom/sso";
 const ASSET_URL = /https:\/\/github\.com\/user-attachments\/assets\/[0-9a-f-]+/g;
+const NO_SSO = "the Chrome profile has no Rover SSO session";
 
-function launch(headless) {
-  return chromium.launchPersistentContext(PROFILE, {
-    channel: "chrome",
-    headless,
-    viewport: { width: 1280, height: 900 },
-  });
+async function launch(headless) {
+  try {
+    return await chromium.launchPersistentContext(PROFILE, {
+      channel: "chrome",
+      headless,
+      viewport: { width: 1280, height: 900 },
+    });
+  } catch (err) {
+    if (/ProcessSingleton|SingletonLock/.test(err.message)) {
+      throw new Error("the Chrome profile is in use: close the pr-media-upload --login window or wait for the other run, then try again");
+    }
+    throw err;
+  }
 }
 
 async function login() {
@@ -47,11 +55,15 @@ async function upload(page, file) {
   // Inline review replies are forms with their own comment box, so take the form around this one.
   const input = box.locator("xpath=ancestor::form[1]").locator('input[type="file"]').first();
   await input.setInputFiles(file);
-  await page.waitForFunction(
-    (el) => /user-attachments\/assets\//.test(el.value),
-    await box.elementHandle(),
-    { timeout: 120_000 },
-  );
+  try {
+    await page.waitForFunction(
+      (el) => /user-attachments\/assets\//.test(el.value),
+      await box.elementHandle(),
+      { timeout: 120_000 },
+    );
+  } catch {
+    throw new Error(`GitHub returned no link for ${path.basename(file)} within 2 minutes, so it may be slow or down: run the same command again (no --login needed)`);
+  }
   const url = (await box.inputValue()).match(ASSET_URL)?.[0];
   await box.fill("");
   if (!url) throw new Error(`no asset URL for ${file}`);
@@ -63,8 +75,20 @@ async function sessionProblem(page) {
   const meta = page.locator('meta[name="user-login"]');
   const login = (await meta.count()) ? await meta.getAttribute("content") : "";
   if (!login) return "the Chrome profile is not logged in to GitHub";
-  if (/^Sign in to /.test(await page.title())) return "the Chrome profile has no Rover SSO session";
+  if (/^Sign in to /.test(await page.title())) return NO_SSO;
   return null;
+}
+
+// The org's SSO approval expires long before the GitHub login. While the Okta session in the
+// profile is alive, pressing Continue on the SSO page renews it without a prompt.
+async function renewSso(page) {
+  await page.goto(SSO_URL);
+  const button = page.getByRole("button", { name: /^Continue$/ });
+  if (!(await button.count())) return;
+  await button.first().click();
+  await page
+    .waitForURL((url) => url.hostname === "github.com" && !url.pathname.endsWith("/sso"), { timeout: 30_000 })
+    .catch(() => {});
 }
 
 async function main() {
@@ -92,7 +116,12 @@ async function main() {
   const context = await launch(true);
   const page = await context.newPage();
   await page.goto(prUrl);
-  const problem = await sessionProblem(page);
+  let problem = await sessionProblem(page);
+  if (problem === NO_SSO) {
+    await renewSso(page);
+    await page.goto(prUrl);
+    problem = await sessionProblem(page);
+  }
   if (problem) {
     await context.close();
     throw new Error(`${problem}: run pr-media-upload --login`);
